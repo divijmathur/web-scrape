@@ -1,62 +1,38 @@
-var express = require("express");
-var mongojs = require("mongojs");
-var cheerio = require("cheerio");
-var axios = require("axios");
-var bodyParser = require("body-parser");
-var app = express();
-app.use(bodyParser());
-app.use(express.static("views"));
-var databaseUrl = "news";
-var collections = ["scrapedNews"];
-var db = mongojs(databaseUrl, collections);
-db.on("error", function(error){
-    console.log("database error ", error)
-});
-app.get("/", function(req,res){
-    res.render("index.html");
-});
-app.get("/all", function(req,res){
-    db.scrapedNews.find({}, function(error,found){
-        if (error) {
-            console.log(error);
-        }
-        else {
-            res.json(found);
-        }
-    });
+const express = require('express');
+const { MongoClient } = require('mongodb');
+const cheerio = require('cheerio');
+const axios = require('axios');
+const path = require('node:path');
+
+const app = express();
+const mongo = new MongoClient(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/news');
+const news = mongo.db().collection('scrapedNews');
+app.use(express.static(path.join(__dirname, 'views')));
+
+app.get('/all', async (req, res) => {
+    try {
+        res.json(await news.find({}).toArray());
+    } catch {
+        res.sendStatus(503);
+    }
 });
 
-function updateDB(title){
-    db.scrapedNews.update({
-        title: title
-    }, {$set: {title: title}},
-    {upsert: true},
-    )
-}
-
-app.get("/scrape", function(req,res){
-    axios.get("https://www.cnn.com/world").then(function(response){
-        var $ = cheerio.load(response.data);
-        $("span.cd__headline-text").each(function(i, element){
-            var title = $(element).text();
-            // if (title && link) {
-            db.scrapedNews.insert({
-                title: title
-            }, function(err, inserted){
-                if (err) {
-                    console.log(err);
-                }
-                else {
-                    console.log(inserted);
-                }
-                updateDB();
-            });
-            // }
+app.get('/scrape', async (req, res) => {
+    try {
+        const response = await axios.get('https://www.cnn.com/world', {
+            timeout: 10000, maxContentLength: 5000000, maxRedirects: 0
         });
-    });
-    res.send("scraping done");
+        const $ = cheerio.load(response.data);
+        const titles = $('span.cd__headline-text').map((_, el) => $(el).text().trim()).get();
+        const writes = [...new Set(titles.filter(Boolean))].map(title => ({
+            updateOne: { filter: { title }, update: { $set: { title } }, upsert: true }
+        }));
+        if (writes.length) await news.bulkWrite(writes);
+        res.send('scraping done');
+    } catch {
+        res.sendStatus(502);
+    }
 });
 
-app.listen(3000, () => {
-    console.log("server is running");
-});
+if (require.main === module) app.listen(process.env.PORT || 3000);
+module.exports = app;
